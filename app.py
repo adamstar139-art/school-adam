@@ -1,12 +1,24 @@
 import streamlit as st
 import pandas as pd
-import plotly.graph_objects as go
-import plotly.express as px
 import sqlite3
 import io
 import os
-import gspread
-from google.oauth2.service_account import Credentials
+import html as html_lib
+
+# NOTE (redesign): plotly / gspread / google-auth are imported lazily inside
+# the chart section / Google-Sheets functions so first paint and every
+# non-chart rerun stay fast. No feature, data, storage or credential changed.
+
+def _db_version():
+    return int(st.session_state.get('_db_version', 0))
+
+def _invalidate_caches():
+    """Call after every write so cached reads never serve stale grades."""
+    st.session_state['_db_version'] = _db_version() + 1
+    try:
+        st.cache_data.clear()
+    except Exception:
+        pass
 
 # =========================================================
 # 0. إعدادات حساب الخدمة والربط بـ Google Sheets عبر st.secrets
@@ -15,6 +27,8 @@ SPREADSHEET_URL = "https://docs.google.com/spreadsheets/d/1XuneQDIfvpqKiuPQ-BcNB
 
 def get_gsheet_worksheet():
     """الاتصال بـ Google Sheets عبر st.secrets أو service_account.json المحشي"""
+    import gspread  # lazy: only on an explicit sync action
+    from google.oauth2.service_account import Credentials
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive"
@@ -121,6 +135,7 @@ def sync_gsheets_to_db_reverse():
             
         conn.commit()
         conn.close()
+        _invalidate_caches()
         return True, f"🟢 تمت المزامنة العكسية بنجاح! تم سحب وتحديث {updated_count} سجل من Google Sheets."
     except Exception as e:
         return False, f"❌ حدث خطأ أثناء المزامنة العكسية: {e}"
@@ -132,7 +147,7 @@ st.set_page_config(
     page_title="نظام رصد الدرجات والرسوم البيانية - متوسطة الثغر النموذجية الأهلية",
     page_icon="📊",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="collapsed"
 )
 
 def clean_html(html_str):
@@ -149,7 +164,7 @@ css_code = """<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/lib
     .main-header {
         background: linear-gradient(135deg, #1e3a8a 0%, #3b82f6 100%);
         color: white;
-        padding: 24px;
+        padding: 16px 20px;
         border-radius: 16px;
         margin-bottom: 20px;
         box-shadow: 0 10px 15px -3px rgba(0,0,0,0.1);
@@ -159,7 +174,7 @@ css_code = """<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/lib
         align-items: center !important;
         justify-content: center !important;
     }
-    .main-header h1 { font-size: 26px; font-weight: 800; margin: 0 0 8px 0; color: #ffffff; text-align: center !important; }
+    .main-header h1 { font-size: 24px; font-weight: 800; margin: 0 0 8px 0; color: #ffffff; text-align: center !important; }
     .main-header p { font-size: 15px; margin: 0; opacity: 0.9; text-align: center !important; }
     .designer-banner {
         margin-top: 12px;
@@ -290,6 +305,24 @@ css_code = """<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/lib
             height: 100% !important;
         }
     }
+    /* ===== Redesign: no sidebar, everything at the top ===== */
+    [data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"],
+    [data-testid="collapsedControl"] { display: none !important; }
+    .block-container { padding-top: 1.2rem !important; padding-bottom: 2rem !important; max-width: 1400px; }
+    .st-key-top_controls { background: #f8fafc; border: 1px solid #e2e8f0 !important;
+        border-radius: 14px; padding: 4px 14px 10px; margin-bottom: 10px; }
+    .st-key-top_nav [data-testid="stRadio"] > div { flex-wrap: wrap; gap: 8px; }
+    .st-key-top_nav [data-testid="stRadio"] label {
+        background: #eef2ff; border: 1px solid #c7d2fe; border-radius: 999px;
+        padding: 7px 16px; margin: 0; cursor: pointer; font-weight: 700; }
+    .st-key-top_nav [data-testid="stRadio"] label:has(input:checked) {
+        background: #1e3a8a; color: #ffffff; border-color: #1e3a8a; }
+    .st-key-top_nav [data-testid="stRadio"] label > div:first-child { display: none; }
+    .stButton > button, .stDownloadButton > button { border-radius: 10px; font-weight: 700; }
+    [data-testid="stMetric"] { background: #ffffff; border: 1px solid #e2e8f0;
+        border-radius: 12px; padding: 10px 14px; }
+    @media (max-width: 640px) { .main-header h1 { font-size: 19px; } }
+    @media print { .st-key-top_nav, .st-key-top_controls { display: none !important; } }
 </style>"""
 st.markdown(clean_html(css_code), unsafe_allow_html=True)
 
@@ -1368,6 +1401,7 @@ def init_db(force=False):
         )
     """)
     
+    c.execute("CREATE INDEX IF NOT EXISTS idx_grades_lookup ON grades(test_name, grade, class_name, seq_num)")
     c.execute("SELECT COUNT(*) FROM grades")
     row_count = c.fetchone()[0]
     if force or row_count < 10:
@@ -1385,7 +1419,8 @@ def init_db(force=False):
         conn.commit()
     conn.close()
 
-def load_all_db_records():
+@st.cache_data(ttl=60, max_entries=4, show_spinner=False)
+def _load_all_db_records_cached(_version):
     conn = sqlite3.connect(DB_FILE)
     df = pd.read_sql_query("""
         SELECT id AS 'المعرف', test_name AS 'الاختبار', grade AS 'الصف الدراسي', class_name AS 'الفصل', seq_num AS 'المسلسل', student_name AS 'اسم الطالب', science AS 'علوم', math AS 'رياضيات', lughati AS 'لغتي', english AS 'انجليزي'
@@ -1394,7 +1429,11 @@ def load_all_db_records():
     conn.close()
     return df
 
-def load_class_students(test_name, grade_name, class_name):
+def load_all_db_records():
+    return _load_all_db_records_cached(_db_version()).copy()
+
+@st.cache_data(ttl=60, max_entries=32, show_spinner=False)
+def _load_class_students_cached(test_name, grade_name, class_name, _version):
     conn = sqlite3.connect(DB_FILE)
     clean_t = str(test_name).strip()
     clean_g = str(grade_name).strip()
@@ -1422,17 +1461,33 @@ def load_class_students(test_name, grade_name, class_name):
     conn.close()
     return df
 
+def load_class_students(test_name, grade_name, class_name):
+    return _load_class_students_cached(test_name, grade_name, class_name, _db_version()).copy()
+
+@st.cache_data(ttl=60, max_entries=16, show_spinner=False)
+def _load_comparison_cached(test_name, grade_name, classes, _version):
+    conn = sqlite3.connect(DB_FILE)
+    placeholders = ', '.join(['?'] * len(classes))
+    query = f"""
+        SELECT class_name, AVG(science) AS 'علوم', AVG(math) AS 'رياضيات', AVG(lughati) AS 'لغتي', AVG(english) AS 'انجليزي'
+        FROM grades
+        WHERE test_name = ? AND grade = ? AND class_name IN ({placeholders})
+        GROUP BY class_name
+    """
+    df = pd.read_sql_query(query, conn, params=[test_name, grade_name] + list(classes))
+    conn.close()
+    return df
+
 def update_student_scores(edited_df):
     conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    for _, row in edited_df.iterrows():
-        c.execute('''
-            UPDATE grades
-            SET science = ?, math = ?, lughati = ?, english = ?
-            WHERE id = ?
-        ''', (row['علوم'], row['رياضيات'], row['لغتي'], row['انجليزي'], row['id']))
+    conn.executemany(
+        'UPDATE grades SET science = ?, math = ?, lughati = ?, english = ? WHERE id = ?',
+        [(r['علوم'], r['رياضيات'], r['لغتي'], r['انجليزي'], r['id'])
+         for _, r in edited_df.iterrows()],
+    )
     conn.commit()
     conn.close()
+    _invalidate_caches()
     return sync_db_to_gsheets()
 def save_new_student(test_name, grade_name, class_name, student_name, s, m, l, e):
     conn = sqlite3.connect(DB_FILE)
@@ -1446,7 +1501,13 @@ def save_new_student(test_name, grade_name, class_name, student_name, s, m, l, e
     ''', (test_name, grade_name, class_name, next_seq, student_name, s, m, l, e))
     conn.commit()
     conn.close()
+    _invalidate_caches()
     return sync_db_to_gsheets()
+
+@st.cache_data(ttl=60, max_entries=4, show_spinner=False)
+def _export_excel_bytes_cached(_version):
+    return export_to_excel_bytes(_load_all_db_records_cached(_version)).getvalue()
+
 def export_to_excel_bytes(df_export):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
@@ -1454,7 +1515,12 @@ def export_to_excel_bytes(df_export):
     output.seek(0)
     return output
 
-init_db()
+@st.cache_resource(show_spinner=False)
+def _init_db_once():
+    init_db()
+    return True
+
+_init_db_once()
 
 # =========================================================
 # 3. الهيدر وشريط الأدوات العلوي Main Header
@@ -1479,30 +1545,34 @@ st.markdown(clean_html(toolbar_html), unsafe_allow_html=True)
 # =========================================================
 # 4. القوائم المنسدلة المتسلسلة
 # =========================================================
-col_t, col_g, col_c = st.columns(3)
-with col_t: selected_test = st.selectbox("📌 1. اختر الاختبار التشخيصي:", TESTS_LIST, index=0)
 grades_map = {
     "الصف الأول المتوسط": ["فصل 101", "فصل 102"],
     "الصف الثاني المتوسط": ["فصل 201", "فصل 202", "فصل 203"],
     "الصف الثالث المتوسط": ["فصل 301", "فصل 302", "فصل 303"]
 }
-with col_g: selected_grade = st.selectbox("🏫 2. اختر الصف الدراسي:", list(grades_map.keys()), index=0)
-with col_c: selected_class = st.selectbox("📚 3. اختر الفصل:", grades_map[selected_grade], index=0)
+with st.container(border=True, key="top_controls"):
+    col_t, col_g, col_c = st.columns(3)
+    with col_t: selected_test = st.selectbox("📌 1. اختر الاختبار التشخيصي:", TESTS_LIST, index=0, key="top_test")
+    with col_g: selected_grade = st.selectbox("🏫 2. اختر الصف الدراسي:", list(grades_map.keys()), index=0, key="top_grade")
+    with col_c: selected_class = st.selectbox("📚 3. اختر الفصل:", grades_map[selected_grade], index=0, key="top_class")
 
 # =========================================================
 # 5. التبويبات الرئيسية Tabs
 # =========================================================
-tab_entry, tab_charts, tab_excel, tab_add = st.tabs([
+_NAV = [
     "📋 رصد درجات الفصل والطباعة",
     "📈 الرسم البياني والمقارنة بين الفصول",
     "🟢 استيراد وتصدير والمزامنة المزدوجة",
-    "➕ إضافة طالب جديد"
-])
+    "➕ إضافة طالب جديد",
+]
+with st.container(key="top_nav"):
+    _section = st.radio("التنقل", _NAV, horizontal=True,
+                        label_visibility="collapsed", key="top_section")
 
 # ---------------------------------------------------------
 # التبويب الأول: رصد درجات الفصل والطباعة
 # ---------------------------------------------------------
-with tab_entry:
+if _section == _NAV[0]:
     st.subheader(f"📋 سجل درجات الطلاب: ({selected_test}) - {selected_grade} - {selected_class}")
     df_students = load_class_students(selected_test, selected_grade, selected_class)
     
@@ -1511,9 +1581,14 @@ with tab_entry:
         st.info("💡 قد تكون البيانات في قاعدة البيانات تضررت نتيجة سحب فارغ من Google Sheets.")
         if st.button("🔄 استعادة قاعدة بيانات جميع الفصول والطلاب (166 طالب)", type="primary"):
             init_db(force=True)
+            _invalidate_caches()
             st.success("تمت استعادة كافة بيانات الفصول والطلاب بنجاح!")
             st.rerun()
     else:
+        _k1, _k2, _k3, _k4, _k5 = st.columns(5)
+        _k1.metric("عدد الطلاب", len(df_students))
+        for _col, _subj in zip((_k2, _k3, _k4, _k5), ['علوم', 'رياضيات', 'لغتي', 'انجليزي']):
+            _col.metric(f"متوسط {_subj}", f"{df_students[_subj].mean():.2f}")
         legend_html = """<div class="color-legend">
             <span style="font-weight:800; color:#1e3a8a;">🎨 دليل التنسيق الشرطي للدرجات:</span>
             <div class="legend-item">
@@ -1571,13 +1646,17 @@ with tab_entry:
             },
             hide_index=True,
             use_container_width=True,
+            height=min(640, 72 + 35 * len(df_students)),
             key=f"editor_{selected_test}_{selected_grade}_{selected_class}"
         )
         
         if st.button("💾 حفظ التعديلات في SQLite + Google Sheets", type="secondary"):
-            update_student_scores(edited_df)
-            st.success("تم الحفظ والمزامنة المزدوجة بنجاح!")
-            st.rerun()
+            _ok, _msg = update_student_scores(edited_df)
+            if _ok:
+                st.toast("تم الحفظ والمزامنة المزدوجة بنجاح!")
+                st.rerun()
+            else:
+                st.warning("تم الحفظ محلياً في SQLite. " + _msg)
 
         st.markdown("<hr>", unsafe_allow_html=True)
         st.markdown('<div class="no-print">📊 <b>عرض جدول الرصد المنسق بالكامل:</b></div>', unsafe_allow_html=True)
@@ -1586,7 +1665,7 @@ with tab_entry:
             rows_html = ""
             for _, row in df_data.iterrows():
                 seq = row['المسلسل']
-                name = row['اسم الطالب']
+                name = html_lib.escape(str(row['اسم الطالب']))
                 
                 if is_blank:
                     rows_html += f"""<tr>
@@ -1659,7 +1738,7 @@ with tab_entry:
 # ---------------------------------------------------------
 # التبويب الثاني: الرسم البياني والمقارنة
 # ---------------------------------------------------------
-with tab_charts:
+elif _section == _NAV[1]:
     # تضمين تنسيق الطباعة وتحديد الاتجاه العرضي (Landscape) وإخفاء العناصر غير المرغوبة
     st.markdown("""
         <style>
@@ -1701,17 +1780,11 @@ with tab_charts:
     if not selected_classes_compare:
         st.warning("يرجى اختيار فصل واحد على الأقل للمقارنة.")
     else:
-        conn = sqlite3.connect(DB_FILE)
-        placeholders = ', '.join(['?'] * len(selected_classes_compare))
-        query = f"""
-            SELECT class_name, AVG(science) AS 'علوم', AVG(math) AS 'رياضيات', AVG(lughati) AS 'لغتي', AVG(english) AS 'انجليزي'
-            FROM grades
-            WHERE test_name = ? AND grade = ? AND class_name IN ({placeholders})
-            GROUP BY class_name
-        """
-        params = [selected_test, selected_grade] + selected_classes_compare
-        df_comp = pd.read_sql_query(query, conn, params=params)
-        conn.close()
+        import plotly.express as px  # lazy: chart section only
+        import plotly.graph_objects as go
+        df_comp = _load_comparison_cached(
+            selected_test, selected_grade,
+            tuple(selected_classes_compare), _db_version()).copy()
 
         if df_comp.empty:
             st.info("لا توجد بيانات للفصول المختارة.")
@@ -1745,20 +1818,19 @@ with tab_charts:
                         fill='toself',
                         name=c_name
                     ))
-                fig_comp.update_layout(title=f"مخطط رادار مقارنة الفصول - {selected_grade}", polar=dict(radialaxis=dict(visible=True, range=[5])))
+                fig_comp.update_layout(title=f"مخطط رادار مقارنة الفصول - {selected_grade}", polar=dict(radialaxis=dict(visible=True, range=[0, 10])))
 
             fig_comp.update_layout(font_family="Cairo", plot_bgcolor="white", margin=dict(l=20, r=20, t=50, b=20))
             st.plotly_chart(fig_comp, use_container_width=True)
 # ---------------------------------------------------------
 # التبويب الثالث: التصدير والمزامنة المزدوجة
 # ---------------------------------------------------------
-with tab_excel:
+elif _section == _NAV[2]:
     st.subheader("🟢 التصدير والمزامنة المزدوجة (SQLite ↔ Google Sheets)")
     col_exp_box, col_sync_box, col_rev_box = st.columns(3)
     
     with col_exp_box:
-        df_all_export = load_all_db_records()
-        excel_data = export_to_excel_bytes(df_all_export)
+        excel_data = _export_excel_bytes_cached(_db_version())
         st.download_button(
             label="📥 تحميل كافة البيانات كملف Excel (.xlsx)",
             data=excel_data,
@@ -1787,7 +1859,7 @@ with tab_excel:
 # ---------------------------------------------------------
 # التبويب الرابع: إضافة طالب جديد
 # ---------------------------------------------------------
-with tab_add:
+else:  # _NAV[3] إضافة طالب جديد
     st.subheader("➕ إضافة طالب جديد ورصد درجات المواد له")
     with st.form("add_student_v7_form", clear_on_submit=True):
         f1, f2 = st.columns(2)
@@ -1808,6 +1880,9 @@ with tab_add:
             if not add_s_name.strip():
                 st.error("يرجى كتابة اسم الطالب.")
             else:
-                save_new_student(add_t, add_g, add_c, add_s_name.strip(), add_s, add_m, add_l, add_e)
-                st.success(f"تمت إضافة الطالب ({add_s_name}) بنجاح ومزامنة بياناته!")
-                st.rerun()
+                _ok, _msg = save_new_student(add_t, add_g, add_c, add_s_name.strip(), add_s, add_m, add_l, add_e)
+                if _ok:
+                    st.toast(f"تمت إضافة الطالب ({add_s_name}) بنجاح ومزامنة بياناته!")
+                    st.rerun()
+                else:
+                    st.warning(f"تمت إضافة الطالب ({add_s_name}) محلياً. " + _msg)
